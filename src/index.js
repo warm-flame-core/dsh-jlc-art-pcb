@@ -445,6 +445,7 @@ export function apply(ctx, config = {}) {
           layers: { type: 'integer', enum: [1, 2, 4, 6], description: '铜层数，默认 2。' },
           thicknessMm: { type: 'number', description: '板厚（毫米），默认 1.6。' },
           outerCopperOz: { type: 'number', description: '外层铜厚（oz），默认 1。' },
+          goldThicknessU: { type: 'number', description: '金厚（微英寸 U"），彩色丝印要求 1。' },
           finish: {
             type: 'string',
             enum: ['osp', 'enig', 'hasl'],
@@ -516,7 +517,8 @@ export function apply(ctx, config = {}) {
         ...args,
         tier: args.tier ?? 'standard',
         board: {
-          layers: 2, thicknessMm: 1.6, outerCopperOz: 1, finish: 'osp', maskColor: 'green',
+          layers: 2, thicknessMm: 1.6, outerCopperOz: 1, goldThicknessU: 1,
+          finish: 'osp', maskColor: 'green',
           ...args.board,
         },
       })
@@ -699,5 +701,203 @@ export function apply(ctx, config = {}) {
       rawInput: args.sourceImage,
     }),
     timeoutMs: 240000,
+  }))
+
+  // ── 工具 3：彩印板（付费彩色丝印）──────────────────────────────
+  // 与单色路线的根本差别：图案是**位图**，不是矢量多边形。
+  // 写 EDA 用 pcb_PrimitiveObject（二进制内嵌对象），导出时 getGerberFile(name, true)
+  // 才产出 Fabrication_Colorful* 四件套；官方只接受 EasyEDA Pro 导出的彩印数据。
+  ctx.tools.register(defineTool({
+    name: 'jlc_build_colorful',
+    description:
+      '把一张插画做成**嘉立创付费彩印板**（彩色丝印，UV 打印）：位图量化 → 矩形板框 → '
+      + '写入 EasyEDA 的丝印层位图对象 → 导出带 FCTS/FCBS/FCBO/FCBM 的 Gerber。'
+      + '彩印是付费工艺，强制「白色阻焊 + 沉金 ENIG + 1oz 铜 + 1U"金厚 + 2/4 层」，'
+      + '不能用免费打样券；图案是油墨不是铜，所以不做线宽/线距校验。'
+      + '板框固定为矩形（可圆角），异形剪影不支持。'
+      + '给了 sessionId 才会自动写 EDA 并导出；不给就只产出图片与 write.js。',
+    parameters: {
+      sourceImage: { type: 'string', required: true, description: '源图绝对路径（PNG/JPG）。' },
+      workDir: { type: 'string', required: true, description: '项目输出目录绝对路径。' },
+      widthMm: { type: 'number', description: '板宽（毫米），默认 66。高度按图比例自动算。' },
+      side: {
+        type: 'string',
+        enum: ['top', 'both'],
+        description: 'top=单面（默认）；both=双面，底面自动镜像。',
+      },
+      colors: { type: 'integer', description: '调色板色数，默认 8（UV 打印机 6 色 + 白）。' },
+      pxPerMm: { type: 'number', description: '位图分辨率（像素/毫米），默认 40（≈1016 dpi）。' },
+      margin: { type: 'number', description: '主体四周留白比例，默认 0.04。' },
+      cornerMm: { type: 'number', description: '板框圆角半径（毫米），默认 3；填 0 为直角。' },
+      dither: { type: 'boolean', description: '量化时是否抖动（默认 true，渐变更顺）。' },
+      addHole: {
+        type: 'boolean',
+        description: '是否打挂孔。默认 false——彩印板通常当摆件/卡片，不是钥匙扣；'
+          + '只有用户明确说要挂件/钥匙扣才打开。',
+      },
+      holeDiameterMm: { type: 'number', description: '挂孔直径（毫米），默认 2.0。' },
+      sessionId: {
+        type: 'string',
+        description: 'EasyEDA session id。给了就自动建工程、写图元、导出彩印 Gerber。',
+      },
+      projectName: { type: 'string', description: 'EDA 工程名（可选，默认用目录名+_colorful）。' },
+      timeoutMs: { type: 'integer', description: '超时毫秒，默认 300000。' },
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          ok: { type: 'boolean', required: true },
+          workDir: { type: 'string', required: true },
+          colorImage: { type: 'string' },
+          bottomImage: { type: 'string' },
+          previewPath: { type: 'string' },
+          scriptPath: { type: 'string' },
+          gerberPath: { type: 'string' },
+          projectDir: { type: 'string' },
+          sessionId: { type: 'string' },
+          boardWidthMm: { type: 'number' },
+          boardHeightMm: { type: 'number' },
+          colors: { type: 'integer' },
+          pxPerMm: { type: 'number' },
+          pngBytes: { type: 'integer' },
+          estimatedFctsBytes: { type: 'integer' },
+          wrote: { type: 'boolean' },
+          warnings: { type: 'array', items: { type: 'string' } },
+          stdoutTail: { type: 'string' },
+          error: { type: 'string' },
+        },
+      },
+      render: (_args, v) => {
+        if (!v.ok) {
+          return [{ type: 'text', text: `彩印板生成失败：${v.error ?? '未知错误'}\n${v.stdoutTail ?? ''}` }]
+        }
+        const lines = [
+          `彩印板已生成（矩形 ${v.boardWidthMm} × ${v.boardHeightMm} mm）`,
+          `位图: ${v.colors} 色 / ${v.pxPerMm} px·mm⁻¹ / ${((v.pngBytes ?? 0) / 1024).toFixed(0)} KB`
+            + `（预估 FCTS ${((v.estimatedFctsBytes ?? 0) / 1024).toFixed(0)} KB）`,
+          `送印图: ${v.colorImage}`,
+        ]
+        if (v.bottomImage) lines.push(`底面图: ${v.bottomImage}`)
+        lines.push(`EDA 脚本: ${v.scriptPath}`)
+        if (v.gerberPath) lines.push(`彩印 Gerber: ${v.gerberPath}（含 FCTS/FCBS/FCBO/FCBM）`)
+        if (v.projectDir) lines.push(`EDA 工程: ${v.projectDir}`)
+        if (v.previewPath) lines.push(`效果图: ${v.previewPath}`)
+        for (const w of v.warnings ?? []) lines.push(`注意: ${w}`)
+        return [{ type: 'text', text: lines.join('\n') }]
+      },
+    },
+    async execute(args, exec) {
+      if (!existsSync(args.sourceImage)) {
+        throw new ToolArgsError([`sourceImage 不存在: ${args.sourceImage}`])
+      }
+      const colorScript = join(HERE, '..', 'tools', 'jlc_colorful.py')
+      if (!existsSync(colorScript)) {
+        return { ok: false, workDir: args.workDir, error: '包安装不完整：缺少 tools/jlc_colorful.py' }
+      }
+      const found = await findUsablePython(pythonPath)
+      if (!found.ok) {
+        return cleanJson({
+          ok: false, workDir: args.workDir,
+          error: `找不到可用的 Python（需要 numpy 与 Pillow）。已尝试：${found.tried.join('; ')}。`,
+        })
+      }
+      const py = found.python
+      const timeout = args.timeoutMs ?? 300000
+      const workDir = resolve(args.workDir)
+      const argv = [
+        colorScript, 'pipeline', args.sourceImage, workDir,
+        '--width-mm', String(args.widthMm ?? 66),
+        '--colors', String(args.colors ?? 8),
+        '--px-per-mm', String(args.pxPerMm ?? 40),
+        '--margin', String(args.margin ?? 0.04),
+        '--corner-mm', String(args.cornerMm ?? 3),
+        '--side', args.side ?? 'top',
+        '--png', join(workDir, 'final.png'),
+      ]
+      if (args.dither === false) argv.push('--no-dither')
+      if (args.addHole) argv.push('--hole', '--hole-dia', String(args.holeDiameterMm ?? 2.0))
+
+      const warnings = []
+      let res
+      try {
+        res = await run(py, argv, timeout, exec?.signal)
+      } catch (err) {
+        return cleanJson({ ok: false, workDir, error: err.message })
+      }
+      if (res.code !== 0) {
+        return cleanJson({
+          ok: false, workDir,
+          stdoutTail: (res.stdout + res.stderr).slice(-1200),
+          error: `Python 退出码 ${res.code}`,
+        })
+      }
+
+      let spec = {}
+      try {
+        const { readFileSync } = await import('node:fs')
+        spec = JSON.parse(readFileSync(join(workDir, 'spec.json'), 'utf8'))
+      } catch { /* spec 读不到不影响主流程 */ }
+      if (spec.pngWithinLimit === false) {
+        warnings.push('位图已超 1.5 MB：FCTS 可能超过 2 MB，工厂选图限制有风险')
+      }
+
+
+      let gerberPath = ''
+      let projectDir = ''
+      let newSession = ''
+      if (args.sessionId) {
+        const edaArgv = [colorScript, 'eda', '--session', args.sessionId, '--dir', workDir]
+        if (args.projectName) edaArgv.push('--project-name', args.projectName)
+        const er = await run(py, edaArgv, timeout, exec?.signal)
+        if (er.code !== 0) {
+          warnings.push('EDA 写入/导出失败：' + (er.stdout + er.stderr).slice(-400))
+        } else {
+          try {
+            const last = er.stdout.trim().split('\n').filter(l => l.trim().startsWith('{')).pop()
+            const data = JSON.parse(last)
+            gerberPath = data.gerberPath ?? ''
+            projectDir = data.projectDir ?? ''
+            newSession = data.newSessionId ?? ''
+            if (data.fcbm === false) {
+              warnings.push('本次导出没有 FCBM（Mark 点文件），下单前请在预览里确认彩印对位')
+            }
+            for (const e of data.errs ?? []) warnings.push(String(e))
+            if (data.error) warnings.push(String(data.error))
+          } catch {
+            warnings.push('EDA 结果无法解析')
+          }
+        }
+      }
+
+      return cleanJson({
+        ok: true,
+        workDir,
+        colorImage: join(workDir, 'color-top.png'),
+        bottomImage: spec.sides === 'both' ? join(workDir, 'color-bot.png') : '',
+        previewPath: existsSync(join(workDir, 'final.png')) ? join(workDir, 'final.png') : '',
+        scriptPath: join(workDir, 'write.js'),
+        gerberPath,
+        projectDir,
+        sessionId: newSession,
+        boardWidthMm: spec.widthMm,
+        boardHeightMm: spec.heightMm,
+        colors: spec.colors,
+        pxPerMm: spec.pxPerMm,
+        pngBytes: spec.pngBytes,
+        estimatedFctsBytes: spec.estimatedFctsBytes,
+        wrote: gerberPath !== '',
+        warnings,
+        stdoutTail: res.stdout.slice(-400),
+      })
+    },
+    presentCall: args => ({
+      card: 'generic',
+      title: `生成彩印板 ${args.widthMm ?? 66}mm`,
+      kind: 'other',
+      rawInput: args.sourceImage,
+    }),
+    timeoutMs: 420000,
   }))
 }

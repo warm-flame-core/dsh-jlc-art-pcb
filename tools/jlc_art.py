@@ -874,12 +874,18 @@ def _point_in_poly(px_: float, py_: float, poly: list) -> bool:
     return inside
 
 
-def _to_path(poly: list, ox: float, oy: float) -> str:
+def _to_path(poly: list, ox: float, oy: float, close: bool = False) -> str:
+    """多边形 → EDA path。close=True 补回首点（板框/闭合图形必须闭合，
+    否则导出的是开口折线，板框校验会判为未闭合）。"""
     out = []
     for i, (x, y) in enumerate(poly):
         mx = round((ox + x) * MM2MIL, 2)
         my = round((oy + y) * MM2MIL, 2)
         out.append(f"{mx},{my}" if i == 0 else f"'L',{mx},{my}")
+    if close and poly:
+        mx = round((ox + poly[0][0]) * MM2MIL, 2)
+        my = round((oy + poly[0][1]) * MM2MIL, 2)
+        out.append(f"'L',{mx},{my}")
     return "[" + ",".join(out) + "]"
 
 
@@ -940,7 +946,7 @@ def cmd_emit(dst: Path, out: Path, offset_x: float = 100.0, offset_y: float = 10
         if name == "outline":
             A("// 板框（异形）")
             A("try {")
-            A(f"  const bo = eda.pcb_MathPolygon.createPolygon({_to_path(board, offset_x, offset_y)});")
+            A(f"  const bo = eda.pcb_MathPolygon.createPolygon({_to_path(board, offset_x, offset_y, close=True)});")
             A("  const bp = await eda.pcb_PrimitivePolyline.create('', 11, bo, 10, false);")
             A("  out.boardOutline = !!bp;")
             A("} catch (e) { out.outlineError = String(e && e.message).slice(0, 140); }")
