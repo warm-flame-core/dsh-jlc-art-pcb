@@ -1,7 +1,7 @@
 {
   "name": "dsh-jlc-art-pcb",
-  "version": "0.1.0",
-  "description": "嘉立创 PCB 艺术板生成工具链 —— Skill + 工艺校验工具，面向二次元/图案装饰板",
+  "version": "0.2.0-alpha.1",
+  "description": "嘉立创 PCB 艺术板生成工具链 —— Skill + 工艺校验 + 单色/沉金/付费彩印流水线，面向二次元/图案装饰板",
   "license": "MIT",
   "type": "module",
   "main": "./lib/index.js",
@@ -15,6 +15,7 @@
   "files": [
     "lib/",
     "tools/jlc_art.py",
+    "tools/jlc_colorful.py",
     "tools/project.py",
     "tools/analyze.py",
     "tools/canvas_audit.py",
@@ -28,7 +29,8 @@
     "LICENSE",
     "README.md",
     "assets/icon-180.png",
-    "assets/preview.png"
+    "assets/preview.png",
+    "tools/jlc_verify.py"
   ],
   "keywords": [
     "dsh",

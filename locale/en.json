@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "JLCPCB art PCB",
-    "description": "JLCPCB tooling for decorative PCB art: a manufacturing-constraint validator tool plus a domain-knowledge skill covering the OSP bare-copper and ENIG multicolour-silkscreen branches.",
+    "description": "JLCPCB tooling for decorative PCB art: constraint validator plus a domain skill covering OSP bare copper, ENIG two-colour, and paid full-colour silkscreen branches, with vector and bitmap pipelines.",
     "detail": "docs/DETAIL.md"
   }
 }

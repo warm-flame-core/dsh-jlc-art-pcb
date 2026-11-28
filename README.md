@@ -28,18 +28,20 @@ dsh plugin --profile web add warm-flame-core/dsh-jlc-art-pcb
 
 | 组件 | 说明 |
 |---|---|
-| `jlc_validate_constraints` 工具 | 校验设计是否满足嘉立创工艺约束 |
-| `jlc_build_artwork` 工具 | 一条命令跑完整流水线 |
+| `jlc_validate_constraints` 工具 | 校验设计是否满足嘉立创工艺约束（含彩印强约束组合） |
+| `jlc_build_artwork` 工具 | 单色/双色（OSP、沉金）流水线：分色 → 矢量 → EDA 脚本 |
+| `jlc_build_colorful` 工具 | **付费彩印板**流水线：位图量化 → 矩形板框 → 写 EDA → 导出彩印 Gerber |
 | `jlc-art-pcb` Skill | 分支决策、八阶段门控、分层方法、EDA 陷阱 |
 
-## 两条工艺分支
+## 三条工艺分支
 
-| | 分支 A：OSP 露铜 | 分支 B：沉金 + 彩色丝印 |
-|---|---|---|
-| 成本 | **免费**（每月 2 张券） | 付费 |
-| 视觉 | 铜色 + 板底色 | 全彩 |
-| 适合 | 线稿、剪影、单色徽记 | 二次元角色、多彩插画 |
-| 硬约束 | — | 仅 2/4 层、白阻焊、沉金、1oz 铜、1U" 金厚、板面无标志 |
+| | A：OSP 露铜 | B：沉金（2–3 色） | C：付费彩印 |
+|---|---|---|---|
+| 成本 | **免费**（每月 2 张券） | **免费**（沉金券，金 ≤20%） | 付费（彩印券 30/50 元可抵） |
+| 视觉 | 铜色 + 板底色 | 金色 + 白色 + 板底色 | 全彩（UV 打印，1200 dpi） |
+| 做法 | 铜/丝印**矢量多边形** | 同左 | 丝印层**位图对象** + 彩印四件套 |
+| 适合 | 线稿、剪影、徽记 | 二次元角色、要金色的图案 | 彩色插画、渐变、双面 |
+| 硬约束 | — | 金面积 ≤20%、2–4 层、1.6mm | 仅 2/4 层、**白阻焊**、沉金、1oz 铜、1U" 金厚、拼板 V-CUT ≥70mm |
 
 **选错分支整块板要重做**，所以 Skill 强制在 P0 定分支。
 
@@ -67,7 +69,22 @@ my-board/
 └── out/           分层掩码
 ```
 
-然后用 EDA 的 CLI 落板：
+彩印（付费）走另一个工具，给了 sessionId 就会自动建工程、写图元、导出带彩印四件套的 Gerber：
+
+```
+jlc_build_colorful
+  sourceImage: F:/我的图/character.png
+  workDir:     F:/projects/art-pcb/color-card
+  widthMm:     66
+  side:        both        # 双面，底面自动镜像
+  addHole:     true
+  sessionId:   <lceda-pro session list 里的 id>
+```
+
+产出：`color-top.png`（送印位图）/ `color-bot.png` / `final.png` / `write.js` /
+`spec.json` / `gerber.zip`（含 `Fabrication_Colorful*` 四件套）/ `project/`（EDA 工程）。
+
+单色路线落板仍需手工 invoke：
 
 ```bash
 lceda-pro open --path <工程路径>
@@ -92,8 +109,11 @@ Python 找不到时：
 
 ## 已知限制
 
-- **单面板**（顶层）。背面镜像尚未实现。
-- **彩色丝印的 `Fabrication_Colorful*` 四文件尚未生成**，彩印分支仍需手工操作。
+- **单色路线仍是单面板**（顶层），背面镜像未实现；**彩印路线支持双面**（底面自动镜像）。
+- **彩印板框固定为矩形**（可圆角）。异形剪影板只在单色路线支持，彩印异形属远期规划。
+- 彩印的「沉金高光 / 镂空 / 装饰孔」尚未接入，当前只做位图 + 矩形板框 + 挂孔。
+- 彩印数据（FCTS/FCBS）是嘉立创私有格式，**只有 EasyEDA Pro 导出的才被接受**，
+  所以彩印必须走 EDA；不提供离线自研生成。
 - 分色阈值按示例图标定，风格差异大的图需重新调参。
 - 不自动下单（嘉立创下单页需人工确认与付款）。
 
