@@ -291,6 +291,29 @@ export function validateDesign(input) {
       push('colorSilk.logo', 'warning',
         `彩色丝印板面不加标志（加标志收 10 元）`, cs.source)
     }
+    const goldU = board.goldThicknessU ?? 1
+    if (goldU !== cs.requiredGoldThicknessU) {
+      push('colorSilk.goldThickness', 'error',
+        `彩色丝印要求金厚 ${cs.requiredGoldThicknessU}U"，当前 ${goldU}U"`, cs.source)
+    }
+    // V-CUT 拼板的硬性门槛：小于 70×70 mm 必须改邮票孔，否则彩印拼板会失败
+    if (board.vcut === true && shortest < 70) {
+      push('colorSilk.vcutSize', 'error',
+        `彩色丝印的 V-CUT 拼板要求尺寸 >= 70×70 mm，当前最短边 ${shortest} mm；请改用邮票孔拼板`,
+        cs.source)
+    }
+    // 板厚：官方三处说法不一致（1.6 仅 / 0.4~2.0 / 所有可选），不做硬判，只提示
+    if (thickness !== 1.6) {
+      push('colorSilk.thickness', 'info',
+        `彩色丝印板厚官方口径不一致（曾写"仅 1.6 mm"，英文文档写 0.4~2.0 mm）；`
+        + `当前 ${thickness} mm，以下单系统实际可选为准`, cs.source)
+    }
+    push('colorSilk.customerCode', 'info',
+      '彩印不走 Gerber 字符层：设计里没有字符层时，工厂会把客编印在阻焊开窗层，'
+      + '位置不可指定、也加不了二维码。版面角落要预留空间', cs.source)
+    push('colorSilk.tolerance', 'info',
+      '彩印数据不随 Gerber 微调一起调整：Gerber 调整超容差时彩印会直接不生成。'
+      + '容差中文文档写 0.2 mm、英文写 2 mm，按 0.2 mm 从严设计（少而整的开窗）', cs.source)
   }
 
   const errors = violations.filter(v => v.severity === 'error').length
