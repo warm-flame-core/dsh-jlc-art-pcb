@@ -14,7 +14,7 @@
  */
 
 import { spawn } from 'node:child_process'
-import { existsSync } from 'node:fs'
+import { existsSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -714,7 +714,8 @@ export function apply(ctx, config = {}) {
       + '写入 EasyEDA 的丝印层位图对象 → 导出带 FCTS/FCBS/FCBO/FCBM 的 Gerber。'
       + '彩印是付费工艺，强制「白色阻焊 + 沉金 ENIG + 1oz 铜 + 1U"金厚 + 2/4 层」，'
       + '不能用免费打样券；图案是油墨不是铜，所以不做线宽/线距校验。'
-      + '板框固定为矩形（可圆角），异形剪影不支持。'
+      + '彩印板只有四种材料状态：油墨 / 白阻焊 / 沉金 / 镂空，所有工艺都是它们的组合。'
+      + '板框固定为矩形（可圆角）；镂空可以是任意形状。'
       + '给了 sessionId 才会自动写 EDA 并导出；不给就只产出图片与 write.js。',
     parameters: {
       sourceImage: { type: 'string', required: true, description: '源图绝对路径（PNG/JPG）。' },
@@ -730,6 +731,53 @@ export function apply(ctx, config = {}) {
       margin: { type: 'number', description: '主体四周留白比例，默认 0.04。' },
       cornerMm: { type: 'number', description: '板框圆角半径（毫米），默认 3；填 0 为直角。' },
       dither: { type: 'boolean', description: '量化时是否抖动（默认 true，渐变更顺）。' },
+      craft: {
+        type: 'string',
+        enum: ['card', 'clean', 'goldOutline', 'goldInnerFrame', 'goldAccent', 'goldHighlight'],
+        description:
+          '工艺预设（三个正交开关的默认组合）：'
+          + 'card=深色卡片+金框（默认，浅色/透明底主体最好看）；'
+          + 'clean=纯彩印；goldOutline=沿剪影压金线；goldInnerFrame=板内金框；'
+          + 'goldAccent=只给金/银配饰沉金（挑不到会明确跳过，不撒碎点）；'
+          + 'goldHighlight=按局部高光沉金。',
+      },
+      backplate: {
+        type: 'string',
+        description:
+          '卡片底色油墨：auto（从画面暗部取色压暗）/ #RRGGBB / none。'
+          + '透明区铺一层深色油墨当「卡纸」，浅色主体不再和白阻焊融成一片。不给就用预设默认。',
+      },
+      backplateInset: { type: 'number', description: '卡片底离板边（毫米），默认 1.6。' },
+      backplateRadius: { type: 'number', description: '卡片底圆角（毫米），默认 4.0。' },
+      keyline: {
+        type: 'string',
+        enum: ['none', 'silhouette', 'frame', 'both'],
+        description:
+          '金色描边：silhouette=沿主体剪影（需透明底，否则自动降级为 frame）/ '
+          + 'frame=沿卡片边 / both / none。不给就用预设默认。',
+      },
+      keylineWidth: { type: 'number', description: '金色描边可见宽度（毫米），默认 0.40。' },
+      cutout: {
+        type: 'string',
+        enum: ['none', 'cornerStars', 'moons', 'scattered'],
+        description: '镂空预设：无 / 四角星 / 顶部弯月 / 散点。要别的形状用 cutoutShapes。',
+      },
+      cutoutShapes: {
+        type: 'array',
+        items: { type: 'object' },
+        description:
+          '任意镂空形状（坐标 mm，原点左下，Y 向上）。每项二选一：'
+          + '①给 points：[[x,y],...] 点序列；'
+          + '②给 shape：heart/crescent/circle/rect/star + cx/cy/r（rect 另有 w/h/radius，'
+          + 'star 另有 numPoints/innerRatio）。',
+      },
+      silkMark: {
+        type: 'boolean',
+        description:
+          '是否放字符层占位小字（默认 true）。官方规则：设计里有字符层 → 客编进丝印层 → '
+          + '彩印不用 Gerber 生产 → 成品无客编；没有字符层 → 客编被放到阻焊开窗层 → 成品带客编。'
+          + '除非明确知道自己在做什么，否则别关。',
+      },
       addHole: {
         type: 'boolean',
         description: '是否打挂孔。默认 false——彩印板通常当摆件/卡片，不是钥匙扣；'
@@ -763,6 +811,13 @@ export function apply(ctx, config = {}) {
           pxPerMm: { type: 'number' },
           pngBytes: { type: 'integer' },
           estimatedFctsBytes: { type: 'integer' },
+          craft: { type: 'string' },
+          goldPct: { type: 'number' },
+          goldBlocks: { type: 'integer' },
+          goldSkipped: { type: 'string' },
+          keylineCount: { type: 'integer' },
+          backplateColor: { type: 'string' },
+          cutoutCount: { type: 'integer' },
           wrote: { type: 'boolean' },
           warnings: { type: 'array', items: { type: 'string' } },
           stdoutTail: { type: 'string' },
@@ -775,10 +830,15 @@ export function apply(ctx, config = {}) {
         }
         const lines = [
           `彩印板已生成（矩形 ${v.boardWidthMm} × ${v.boardHeightMm} mm）`,
+          `工艺: ${v.craft ?? '-'}${v.goldPct ? ` · 沉金 ${v.goldPct}%` : ''}`
+            + `${v.keylineCount ? ` · 金线 ${v.keylineCount} 条` : ''}`
+            + `${v.backplateColor ? ` · 卡片底 ${v.backplateColor}` : ''}`
+            + `${v.cutoutCount ? ` · 镂空 ${v.cutoutCount} 个` : ''}`,
           `位图: ${v.colors} 色 / ${v.pxPerMm} px·mm⁻¹ / ${((v.pngBytes ?? 0) / 1024).toFixed(0)} KB`
             + `（预估 FCTS ${((v.estimatedFctsBytes ?? 0) / 1024).toFixed(0)} KB）`,
           `送印图: ${v.colorImage}`,
         ]
+        if (v.goldSkipped) lines.push(`注意: 本图未出沉金 —— ${v.goldSkipped}`)
         if (v.bottomImage) lines.push(`底面图: ${v.bottomImage}`)
         lines.push(`EDA 脚本: ${v.scriptPath}`)
         if (v.gerberPath) lines.push(`彩印 Gerber: ${v.gerberPath}（含 FCTS/FCBS/FCBO/FCBM）`)
@@ -818,6 +878,24 @@ export function apply(ctx, config = {}) {
       ]
       if (args.dither === false) argv.push('--no-dither')
       if (args.addHole) argv.push('--hole', '--hole-dia', String(args.holeDiameterMm ?? 2.0))
+      if (args.craft) argv.push('--craft', String(args.craft))
+      if (args.backplate) argv.push('--backplate', String(args.backplate))
+      if (args.backplateInset != null) argv.push('--backplate-inset', String(args.backplateInset))
+      if (args.backplateRadius != null) argv.push('--backplate-radius', String(args.backplateRadius))
+      if (args.keyline) argv.push('--keyline', String(args.keyline))
+      if (args.keylineWidth != null) argv.push('--keyline-width', String(args.keylineWidth))
+      if (args.cutout) argv.push('--cutout', String(args.cutout))
+      if (args.silkMark === false) argv.push('--no-silk-mark')
+      if (Array.isArray(args.cutoutShapes) && args.cutoutShapes.length > 0) {
+        // 自定义形状走 JSON 文件：参数本身可能有几十个点，塞进命令行会被长度上限卡住
+        const specPath = join(workDir, 'cutouts.json')
+        try {
+          writeFileSync(specPath, JSON.stringify({ cutouts: args.cutoutShapes }, null, 2), 'utf8')
+          argv.push('--cutout', 'custom', '--cutout-json', specPath)
+        } catch (err) {
+          return cleanJson({ ok: false, workDir, error: `写 cutouts.json 失败：${err.message}` })
+        }
+      }
 
       const warnings = []
       let res
@@ -887,6 +965,13 @@ export function apply(ctx, config = {}) {
         pxPerMm: spec.pxPerMm,
         pngBytes: spec.pngBytes,
         estimatedFctsBytes: spec.estimatedFctsBytes,
+        craft: spec.craft,
+        goldPct: spec.goldPct,
+        goldBlocks: spec.goldBlocks ?? null,
+        goldSkipped: spec.goldSkipped ?? '',
+        keylineCount: spec.goldStrokeCount ?? 0,
+        backplateColor: spec.backplate?.color ?? '',
+        cutoutCount: spec.cutoutCount ?? 0,
         wrote: gerberPath !== '',
         warnings,
         stdoutTail: res.stdout.slice(-400),
