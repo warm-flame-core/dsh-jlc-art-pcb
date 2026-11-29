@@ -1,6 +1,6 @@
 {
   "name": "dsh-jlc-art-pcb",
-  "version": "0.2.0-alpha.1",
+  "version": "0.2.0-beta.1",
   "description": "嘉立创 PCB 艺术板生成工具链 —— Skill + 工艺校验 + 单色/沉金/付费彩印流水线，面向二次元/图案装饰板",
   "license": "MIT",
   "type": "module",
