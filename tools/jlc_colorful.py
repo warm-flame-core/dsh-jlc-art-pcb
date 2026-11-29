@@ -72,6 +72,16 @@ GOLD_OVERLAP_MM = 0.12         # 开窗比挖空大 0.12mm：让油墨压住金�
 INNER_FRAME_MARGIN_MM = 0.60   # 内嵌金框离板边距离（包边沉金做不了）
 INNER_FRAME_WIDTH_MM = 1.20    # 金框环宽
 
+# ── 卡片化 ────────────────────────────────────────────────────────────
+# 彩印板只有四种材料状态：①油墨 ②白阻焊（透明区） ③沉金 ④镂空。
+# 「背景板」= 在透明区先铺一层深色油墨（白底/浅色主体不再糊成一片）；
+# 「金线」= 沿剪影或卡片边压一条 0.4mm 金色描边（贴纸感/卡册感的主要来源）。
+BACKPLATE_DEFAULT_INSET_MM = 1.6
+BACKPLATE_DEFAULT_RADIUS_MM = 4.0
+KEYLINE_WIDTH_MM = 0.40
+KEYLINE_MIN_PERIMETER_MM = 2.0
+KEYLINE_SIMPLIFY_MM = 0.10
+
 
 def log(msg: str) -> None:
     print(msg, flush=True)
@@ -116,23 +126,114 @@ CRAFT_PRESETS = {
         "name": "内嵌金框",
         "desc": "离板边 0.6mm 往内画一圈沉金框（环宽 1.2mm），中间全彩。卡片感最强。"
                 "**不是包边**：板框最外一圈做不了沉金（工厂先切割再镀铜，会留空隙）。",
-        "goldPct": 8.0,
+        "goldPct": 0.0,
         "goldStrategy": "innerFrame",
         "copperPour": "full",
         "bestFor": "收藏卡、通行证、有外框设计的图",
         "risk": "环宽固定，窄长板会显得框很粗；离板边不足会触发挥边风险",
     },
     "goldOutline": {
-        "name": "金线描边",
-        "desc": "按轮廓描一圈沉金线（≥0.2mm），做烫金卡片质感。",
-        "goldPct": 10.0,
-        "goldStrategy": "outline",
+        "name": "金色描边",
+        "desc": "沿主体剪影压一条 0.4mm 金色描边（位图挖透明 + 铜线 + 开窗），"
+                "像贴纸/徽章的金属包边。不需要图中本来有金色。",
+        "goldPct": 0.0,
+        "goldStrategy": "none",
+        "keyline": "silhouette",
+        "keylineWidthMm": 0.40,
         "copperPour": "full",
-        "bestFor": "线稿感强、轮廓清晰的角色/纹章",
-        "risk": "线宽 <0.2mm 会被 Gerber 微调吃掉，甚至触发彩印不生成；细碎毛发的图不要用",
+        "bestFor": "剪影清晰的立绘、透明底素材、纪念牌",
+        "risk": "轮廓细碎（发丝、飘带）会被简化，太小的分叉不描",
+    },
+    "card": {
+        "name": "深色卡片",
+        "desc": "整板先铺一层深色油墨当「卡纸」，浅色主体压在上面不再和白底融成一片；"
+                "离板边 1.6mm 处再压一圈金色框，最外留白边。卡册/收藏卡观感。",
+        "goldPct": 0.0,
+        "goldStrategy": "none",
+        "backplate": "auto",
+        "backplateInsetMm": 1.6,
+        "backplateRadiusMm": 4.0,
+        "keyline": "frame",
+        "keylineWidthMm": 0.40,
+        "copperPour": "full",
+        "bestFor": "白/浅色主体、透明底立绘、想要收藏卡质感的图",
+        "risk": "深色底会吃掉插画自带的暗部；白边只有 1.6mm，裁切偏移会更明显",
     },
 }
-DEFAULT_CRAFT = "goldAccent"
+DEFAULT_CRAFT = "card"
+
+
+# ── 卡片化的几何辅助 ───────────────────────────────────────────────
+
+def _hex_to_rgb(value: str) -> tuple[int, int, int]:
+    s = value.strip().lstrip("#")
+    if len(s) == 3:
+        s = "".join(ch * 2 for ch in s)
+    if len(s) != 6:
+        raise SystemExit(f"背景板颜色格式不对：{value}（要 #RRGGBB）")
+    return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+
+
+def auto_backplate_color(rgb: np.ndarray, alpha: np.ndarray) -> tuple[int, int, int]:
+    """从画面暗部取一个「同色相、压暗」的底色，避免固定黑底与插画撞色。"""
+    vis = rgb[alpha > 127]
+    if vis.size == 0:
+        return (20, 22, 28)
+    luma = vis.astype(np.float32) @ np.array([0.299, 0.587, 0.114], dtype=np.float32)
+    dark = vis[luma <= np.percentile(luma, 25)]
+    if dark.size == 0:
+        dark = vis
+    med = np.median(dark.astype(np.float32), axis=0)
+    mx = float(med.max()) or 1.0
+    scaled = med * (46.0 / mx)          # 压到很暗，只保留色相
+    return tuple(int(max(8, min(255, round(c)))) for c in scaled)
+
+
+def rounded_rect_mask(w_px: int, h_px: int, inset_mm: float, radius_mm: float,
+                      px_per_mm: float) -> np.ndarray:
+    """板内缩一圈的圆角矩形掩膜（像素坐标，左上原点）。"""
+    img = Image.new("L", (w_px, h_px), 0)
+    d = ImageDraw.Draw(img)
+    x0, y0 = inset_mm * px_per_mm, inset_mm * px_per_mm
+    x1, y1 = w_px - 1 - inset_mm * px_per_mm, h_px - 1 - inset_mm * px_per_mm
+    if x1 - x0 < 2 or y1 - y0 < 2:
+        return np.asarray(img) > 127
+    r = max(0.0, min(radius_mm * px_per_mm, (x1 - x0) / 2 - 0.5, (y1 - y0) / 2 - 0.5))
+    if r <= 1.0:
+        d.rectangle([x0, y0, x1, y1], fill=255)
+    else:
+        d.rounded_rectangle([x0, y0, x1, y1], radius=r, fill=255)
+    return np.asarray(img) > 127
+
+
+def ribbon_quads(points_mm: list, width_mm: float, closed: bool = True) -> list:
+    """折线 → 一串填充四边形（每段一个 + 每个拐点一个小方块）。
+
+    为什么不用「环形多边形」：EDA 的单多边形填充没有孔洞概念，
+    环的内孔会被一起填满 → 环带变成实心圆盘（实测踩过）。
+    拆成四边的办法只适合矩形框；沿剪影的环形只能这样切成小块。
+    """
+    pts = [tuple(p) for p in points_mm]
+    if len(pts) < 2:
+        return []
+    if closed and pts[0] != pts[-1]:
+        pts.append(pts[0])
+    hw = width_mm / 2.0
+    quads: list = []
+    for i in range(len(pts) - 1):
+        (x0, y0), (x1, y1) = pts[i], pts[i + 1]
+        dx, dy = x1 - x0, y1 - y0
+        seg = math.hypot(dx, dy)
+        if seg < 1e-6:
+            continue
+        nx, ny = -dy / seg * hw, dx / seg * hw
+        quads.append([(x0 + nx, y0 + ny), (x1 + nx, y1 + ny),
+                      (x1 - nx, y1 - ny), (x0 - nx, y0 - ny)])
+    patch = pts[:-1] if closed else pts
+    for (x, y) in patch:
+        quads.append([(x - hw, y - hw), (x + hw, y - hw),
+                      (x + hw, y + hw), (x - hw, y + hw)])
+    return [[[round(q[0], 3), round(q[1], 3)] for q in quad] for quad in quads]
 
 # ══════════════════════════════════════════════════════════════════════
 # 图像准备
@@ -164,15 +265,76 @@ def subject_box(rgb: np.ndarray, alpha: np.ndarray | None, margin: float):
     return (max(0, x0 - pad), max(0, y0 - pad), min(W, x1 + pad), min(H, y1 + pad)), method
 
 
+def _loop_signed_area(loop: list) -> float:
+    """鞋带公式（像素坐标，y 向下）。外轮廓与内孔的方向相反，用来区分两者。"""
+    s = 0.0
+    n = len(loop)
+    for i in range(n):
+        x1, y1 = loop[i]
+        x2, y2 = loop[(i + 1) % n]
+        s += x1 * y2 - x2 * y1
+    return s / 2.0
+
+
+def outer_loops(mask: np.ndarray, min_area_ratio: float = 0.01,
+                max_loops: int = 4) -> list:
+    """只要外轮廓，丢掉内孔（白底图里「白头发被洪水填充吃掉」会产生上百个内孔）。
+
+    判据：取面积最大的那个轮廓的方向为正，同方向的才是外轮廓；
+    再按面积过滤掉 < 最大面积 × min_area_ratio 的碎轮廓。
+    """
+    loops = [lp for lp in _build_edge_loops(mask) if len(lp) >= 4]
+    if not loops:
+        return []
+    areas = [abs(_loop_signed_area(lp)) for lp in loops]
+    main = max(range(len(loops)), key=lambda i: areas[i])
+    sign = 1.0 if _loop_signed_area(loops[main]) > 0 else -1.0
+    keep = []
+    for lp, ar in zip(loops, areas):
+        if ar < areas[main] * min_area_ratio:
+            continue
+        if (_loop_signed_area(lp) > 0) != (sign > 0):
+            continue
+        keep.append(lp)
+    keep.sort(key=lambda lp: -abs(_loop_signed_area(lp)))
+    return keep[:max_loops]
+
+
+def _polyline_length(points_mm: list, closed: bool = False) -> float:
+    if len(points_mm) < 2:
+        return 0.0
+    pts = list(points_mm) + ([points_mm[0]] if closed else [])
+    total = 0.0
+    for i in range(len(pts) - 1):
+        dx = pts[i + 1][0] - pts[i][0]
+        dy = pts[i + 1][1] - pts[i][1]
+        total += math.hypot(dx, dy)
+    return total
+
+
+def _largest_loop(mask: np.ndarray) -> list | None:
+    loops = [lp for lp in _build_edge_loops(mask) if len(lp) >= 4]
+    if not loops:
+        return None
+    return max(loops, key=lambda lp: _polyline_length(lp, closed=True))
+
+
 def prepare_art(rgb, alpha, box, width_mm, colors, px_per_mm, dither,
                 gold_pct: float = 0.0, gold_strategy: str = "highlights",
                 gold_mask_path: Path | None = None,
-                gold_region_ids: list[int] | None = None):
-    """裁到主体 → 缩放到板尺寸 → （可选）挖沉金高光 → 量化调色板 → 出 PNG 字节。
+                gold_region_ids: list[int] | None = None,
+                backplate: str | None = None,
+                backplate_inset_mm: float = BACKPLATE_DEFAULT_INSET_MM,
+                backplate_radius_mm: float = BACKPLATE_DEFAULT_RADIUS_MM,
+                keyline: str | None = None,
+                keyline_width_mm: float = KEYLINE_WIDTH_MM):
+    """裁到主体 → 缩放到板尺寸 → 铺卡片底 → 挖金区 → 描金线 → 量化 → PNG。
 
-    `gold_pct > 0` 时：在缩放后的图上挑高光区，把它从位图里挖成透明（= 不印），
-    同时输出该掩膜，供 EDA 画铜 + 阻焊开窗（成品就是沉金）。
-    两份数据来自同一张掩膜，所以**天然对位**。
+    三个「谁表现什么」的开关，可以单独开、也可以叠加：
+      * `gold_pct` / `gold_strategy`：块状沉金（配饰 / 高光），位图挖透明 + 多边形；
+      * `backplate`：卡片底色油墨（透明区不再直接露白阻焊）；
+      * `keyline`：沿主体剪影或卡片边压金色描边（ribbon 四边形，不产生环孔）。
+    挖透明与几何来自同一份像素掩膜 / 同一组折线，所以天然对位。
     """
     x0, y0, x1, y1 = box
     crop_rgb = Image.fromarray(rgb[y0:y1, x0:x1], "RGB")
@@ -195,62 +357,151 @@ def prepare_art(rgb, alpha, box, width_mm, colors, px_per_mm, dither,
     art = crop_rgb.resize((target_w, target_h), Image.LANCZOS)
     am = crop_alpha.resize((target_w, target_h), Image.LANCZOS).point(lambda v: 255 if v > 127 else 0)
 
+    ppm = target_w / width_mm
     n = max(2, min(64, colors))
-    quant = art.quantize(colors=n, method=Image.Quantize.MEDIANCUT,
-                         dither=Image.Dither.FLOYDSTEINBERG if dither else Image.Dither.NONE)
-    pal = list(quant.getpalette() or [])[: n * 3]
-    idx = np.asarray(quant, dtype=np.uint8).copy()
+    rgb_np = np.asarray(art.convert("RGB")).copy()
+    a = np.asarray(am).copy()
+    figure_mask = (a > 127).copy()
+    fig = a > 127
 
-    a = np.asarray(am)
+    # ① 卡片底：透明区先铺一层深色油墨（浅色主体不再和白底融为一体）
+    backplate_info = None
+    if backplate and str(backplate).strip().lower() not in ("", "none", "off"):
+        if str(backplate).strip().lower() == "auto":
+            color = auto_backplate_color(rgb_np, a)
+        else:
+            color = _hex_to_rgb(str(backplate))
+        shape = rounded_rect_mask(target_w, target_h, backplate_inset_mm,
+                                  backplate_radius_mm, ppm)
+        base = np.array(color, dtype=np.uint8)
+        rgb_np = np.where(fig[..., None], rgb_np, base)
+        a = np.where(shape, 255, 0).astype(np.uint8)
+        fig = a > 127
+        backplate_info = {
+            "color": "#%02x%02x%02x" % color,
+            "insetMm": round(backplate_inset_mm, 2),
+            "radiusMm": round(backplate_radius_mm, 2),
+        }
+
+    # ② 块状沉金
     gold_mask = None
     _polys: list = []
     gold_stats = {"goldPct": 0.0, "regions": 0}
     if gold_region_ids:
         # 按「候选区域编号」选：AI/用户指认过的那几块
-        lab, regs = gold_candidates(np.asarray(art.convert("RGB")), a > 127,
-                                    target_w / width_mm)
+        lab, regs = gold_candidates(rgb_np, fig, ppm)
         gold_mask = mask_from_region_ids(lab, regs, gold_region_ids)
         picked = [r for r in regs if r["id"] in set(gold_region_ids)]
         gold_stats = {
-            "goldPct": round(float(gold_mask.sum()) / max(1, int((a > 127).sum())) * 100, 2),
+            "goldPct": round(float(gold_mask.sum()) / max(1, int(fig.sum())) * 100, 2),
             "regions": len(picked),
             "source": "region-ids",
             "pickedIds": gold_region_ids,
             "picked": picked,
         }
-        _polys = gold_polygons(gold_mask, target_w / width_mm)
+        _polys = gold_polygons(gold_mask, ppm)
         a = knock_out(a, gold_mask)
-        idx, pal = _requantize_ignoring_transparent(
-            np.asarray(crop_rgb.resize((target_w, target_h), Image.LANCZOS).convert("RGB")),
-            a, n, dither)
     elif gold_mask_path is not None:
         # 外部蒙版优先：不再猜位置，只做「挖透明 + 出多边形」
         ext = load_external_gold_mask(gold_mask_path, (target_w, target_h))
-        gold_mask = ext & (a > 127)
-        area_mm2 = float(gold_mask.sum()) / (target_w / width_mm) ** 2
+        gold_mask = ext & fig
+        area_mm2 = float(gold_mask.sum()) / (ppm ** 2)
         gold_stats = {
-            "goldPct": round(area_mm2 / (target_w * target_h / (target_w / width_mm) ** 2) * 100, 2),
+            "goldPct": round(area_mm2 / (width_mm * height_mm) * 100, 2),
             "regions": len(_build_edge_loops(gold_mask)),
             "source": "external-mask",
         }
-        gold_mask = _filter_blobs(gold_mask, target_w / width_mm, GOLD_MIN_AREA_MM2, 80)
-        _polys = gold_polygons(gold_mask, target_w / width_mm)
+        gold_mask = _filter_blobs(gold_mask, ppm, GOLD_MIN_AREA_MM2, 80)
+        _polys = gold_polygons(gold_mask, ppm)
         a = knock_out(a, gold_mask)
-        idx, pal = _requantize_ignoring_transparent(
-            np.asarray(crop_rgb.resize((target_w, target_h), Image.LANCZOS).convert("RGB")),
-            a, n, dither)
+    elif gold_strategy == "innerFrame":
+        # 内嵌金框：四条独立矩形，**必须**从位图里挖掉同样的四条，否则油墨会盖住金。
+        # 早期用一个「沿主体距离变换的环带」做掩膜，结果环带多边形的内孔被填充，
+        # 整块主体被挖成透明 → 预览变成一张白椭圆（实测踩过）。
+        bars_mm = _frame_polys(width_mm, height_mm)
+        bar_img = Image.new("L", (target_w, target_h), 0)
+        bd = ImageDraw.Draw(bar_img)
+        for bar in bars_mm:
+            bd.polygon([(x * ppm, target_h - y * ppm) for x, y in bar], fill=255)
+        gold_mask = np.asarray(bar_img) > 127
+        a = knock_out(a, gold_mask)
+        area_mm2 = float(gold_mask.sum()) / (ppm ** 2)
+        gold_stats = {
+            "goldPct": round(area_mm2 / (width_mm * height_mm) * 100, 2),
+            "regions": len(bars_mm),
+            "source": "inner-frame",
+        }
     elif gold_pct > 0:
-        crop_rgb_np = np.asarray(art.convert("RGB"))
-        gold_mask, gold_stats = pick_gold_from_figure(crop_rgb_np, a > 127,
-                                                      target_w / width_mm, gold_pct,
+        gold_mask, gold_stats = pick_gold_from_figure(rgb_np, fig, ppm, gold_pct,
                                                       gold_strategy)
-        gold_mask = _reconcile_mask(gold_mask, px_per_mm=target_w / width_mm)
-        _polys = gold_polygons(gold_mask, target_w / width_mm)
+        gold_mask = _reconcile_mask(gold_mask, px_per_mm=ppm)
+        _polys = gold_polygons(gold_mask, ppm)
         a = knock_out(a, gold_mask)
-        idx, pal = _requantize_ignoring_transparent(
-            np.asarray(art.convert("RGB")), a, n, dither)
 
+    # ③ 金色描边：沿主体剪影 / 沿卡片边（ribbon 四边形，不会把环孔填实）
+    gold_strokes: list = []
+    keyline_kind = (keyline or "").strip().lower()
+    if keyline_kind not in ("", "none", "off"):
+        kwidth = max(0.20, float(keyline_width_mm))
+        band_px = max(1, int(round(kwidth * ppm)))
+        if keyline_kind == "silhouette" and alpha is None:
+            # 不透明图没有可分离背景：剪影掩膜≈整幅画，描边只会贴着板边（等于没有），
+            # 还容易被白底洪水填充搞得满画面乱爬。改成内缩金框，观感更稳。
+            log("  ! 源图没有透明底，剪影描边改为内缩金框（要真描边请先抠图）")
+            keyline_kind = "frame"
+        loops_mm: list = []
+        loops_px: list = []
+        if keyline_kind in ("frame", "both"):
+            # 卡片边是已知几何，直接用 mm 圆角矩形，别从像素轮廓里描（会出上万个小四边形）
+            r = max(0.0, min(backplate_radius_mm,
+                             (width_mm - 2 * backplate_inset_mm) / 2 - 0.01,
+                             (height_mm - 2 * backplate_inset_mm) / 2 - 0.01))
+            frame_mm = rounded_rect_points(backplate_inset_mm, backplate_inset_mm,
+                                           width_mm - 2 * backplate_inset_mm,
+                                           height_mm - 2 * backplate_inset_mm, r)
+            if _polyline_length(frame_mm, closed=True) >= KEYLINE_MIN_PERIMETER_MM:
+                loops_mm.append(frame_mm)
+                loops_px.append([(x * ppm, target_h - y * ppm) for x, y in frame_mm])
+        if keyline_kind in ("silhouette", "both"):
+            # 剪影：透明底用 alpha；白底图用 derive_figure 的「白底洪水填充」，
+            # 否则主体掩膜 = 整张画 → 描边贴着板边，等于没有。
+            src_rgb_np = np.asarray(art.convert("RGB"))
+            src_alpha_np = np.asarray(am)
+            sil, _ = derive_figure(src_rgb_np, src_alpha_np if alpha is not None else None)
+            for lp in outer_loops(sil):
+                if len(lp) < 4:
+                    continue
+                sp = _dp(lp, max(1.0, KEYLINE_SIMPLIFY_MM * ppm))
+                if len(sp) < 4:
+                    continue
+                mm = [[round(x / ppm, 3), round((target_h - y) / ppm, 3)] for x, y in sp]
+                if _polyline_length(mm, closed=True) < KEYLINE_MIN_PERIMETER_MM:
+                    continue
+                loops_mm.append(mm)
+                loops_px.append(sp)
+        if loops_mm:
+            band = Image.new("L", (target_w, target_h), 0)
+            bd = ImageDraw.Draw(band)
+            for lp in loops_px:
+                bd.line([(float(x), float(y)) for x, y in lp], fill=255,
+                        width=band_px, joint="curve")
+            a = knock_out(a, np.asarray(band) > 127)
+            for lp in loops_mm:
+                gold_strokes.append({
+                    "points": lp,
+                    "closed": True,
+                    "inkWidthMm": round(kwidth, 3),
+                    # 开窗比挖空大 2×overlap：油墨压住金边，避免对位白缝
+                    "widthMm": round(kwidth + 2 * GOLD_OVERLAP_MM, 3),
+                })
+            line_area = sum(_polyline_length(lp, closed=True) for lp in loops_mm) * kwidth
+            gold_stats = dict(gold_stats)
+            gold_stats["keylinePct"] = round(line_area / (width_mm * height_mm) * 100, 2)
+            gold_stats["keylineCount"] = len(loops_mm)
+
+    # ④ 量化 + 透明索引
     use_transparency = bool(np.any(a == 0))
+    idx, pal = _requantize_ignoring_transparent(rgb_np, a, n, dither)
     info = {}
     if use_transparency:
         trans_idx = len(pal) // 3
@@ -274,14 +525,21 @@ def prepare_art(rgb, alpha, box, width_mm, colors, px_per_mm, dither,
         "transparent": use_transparency,
         "goldMask": gold_mask,
         "goldPolys": _polys,
+        "goldStrokes": gold_strokes,
         "goldStats": gold_stats,
-        "figureMask": np.asarray(am) > 127,
+        "backplate": backplate_info,
+        "figureMask": figure_mask,
     }
 
 
 def fit_budget(rgb, alpha, box, width_mm, colors, px_per_mm, dither, gold_pct=0.0,
                gold_strategy: str = "highlights", gold_mask_path: Path | None = None,
-               gold_region_ids: list[int] | None = None):
+               gold_region_ids: list[int] | None = None,
+               backplate: str | None = None,
+               backplate_inset_mm: float = BACKPLATE_DEFAULT_INSET_MM,
+               backplate_radius_mm: float = BACKPLATE_DEFAULT_RADIUS_MM,
+               keyline: str | None = None,
+               keyline_width_mm: float = KEYLINE_WIDTH_MM):
     """压到 MAX_PNG_BYTES 以内：先降色阶，再降像素密度。
 
     默认 256 色（PNG8 上限）—— UV 打印机自己是 6 色分色，我们再狠压只会丢渐变。
@@ -300,7 +558,9 @@ def fit_budget(rgb, alpha, box, width_mm, colors, px_per_mm, dither, gold_pct=0.
             continue
         seen.add(key)
         art = prepare_art(rgb, alpha, box, width_mm, c, p, dither, gold_pct,
-                          gold_strategy, gold_mask_path, gold_region_ids)
+                          gold_strategy, gold_mask_path, gold_region_ids,
+                          backplate, backplate_inset_mm, backplate_radius_mm,
+                          keyline, keyline_width_mm)
         if best is None or len(art["pngBytes"]) < len(best["pngBytes"]):
             best = art
         if len(art["pngBytes"]) <= MAX_PNG_BYTES:
@@ -648,29 +908,56 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
     score[local <= 0] = 0.0                        # 不比周围亮的，直接排除
     score[~figure] = 0.0
 
+    block_mask = None
+    stats_note = {}
     if strategy == "accents":
         # 「金色配饰」策略：只管色相像金属的地方（宝石镶边、发饰、纽扣、武器）。
-        # 高光分数只在候选区内排序，不额外扩到别处 —— 这样沉金一定落在配饰上。
+        # 关键改动（2026-11-29）：**按连通块整体选**，不再按像素 top-K。
+        # 以前按像素吃满目标面积，结果把背景里的碎亮点也吃进来 → 满画面撒金点
+        # （greenhat / frieren 实测各 60 颗）。现在要求「成块的配饰」：
+        #   面积 0.5–40 mm²、bbox 填充率 ≥0.35、块级均分高，最多取 10 块。
         cand = warm_candidates(rgb, figure)
-        # 候选太少（<主体 0.5%）说明这张图没有明显金属件 → 退回高光策略。
-        # 实测 luffy 水彩图只有 1 块候选，做出来等于没沉金。
         if cand.sum() < figure.sum() * 0.005:
-            score = 0.75 * local_n + 0.25 * np.clip(grad_n, 0, 1)
-            score[local <= 0] = 0.0
-            score[~figure] = 0.0
+            # 没有金属色候选 = 这张图没有明确金饰。**不退回高光策略**：
+            # 高光是「哪里亮挑哪里」，在浅色/白底图上会把背景碎亮点一起吃掉，
+            # 成品是满画面撒金点（greenhat / frieren 实测都是这样）。
+            # 宁可这张图不出金，让 AI/用户改用 card / goldOutline / 人工指定区域。
+            return (np.zeros(figure.shape, dtype=bool),
+                    {"goldPct": 0.0, "regions": 0,
+                     "skipped": "无金属色候选，判定没有明确金饰"
+                                "（建议 card / goldOutline，或用 candidates 人工指认区域）"})
         else:
-            score[~cand] = 0.0
-            # 碎块保护：候选连不成「像配饰的块」时，判定这张图没有明确金饰。
-            # 实测 greenhat（浅色系、无金饰）被撒了 60+ 颗碎金点，观感很差。
-            # 判据：平均块面积 < 1.2 mm² → 视为碎噪，整类关掉。
-            _lbl_tmp, _regs_tmp = label_components(cand)
-            _big = [r for r in _regs_tmp if r["pixels"] / (px_per_mm ** 2) >= 1.2]
-            if not _big or (sum(r["pixels"] for r in _big)
-                            < cand.sum() * 0.35):
-                # 整体关掉沉金：把目标比例清零，交给上层跳过
+            lbl, regs = label_components(cand & figure)
+            picked = []
+            for r in regs:
+                area_mm2 = r["pixels"] / (px_per_mm ** 2)
+                if area_mm2 < 0.50 or area_mm2 > 40.0:
+                    continue
+                x0, y0, x1, y1 = r["bbox"]
+                bbox_mm2 = ((x1 - x0 + 1) * (y1 - y0 + 1)) / (px_per_mm ** 2)
+                if bbox_mm2 <= 0 or area_mm2 / bbox_mm2 < 0.35:
+                    continue
+                m = lbl == r["label"]
+                picked.append({"areaMm2": area_mm2, "score": float(score[m].mean()),
+                               "mask": m})
+            if not picked:
                 return (np.zeros(figure.shape, dtype=bool),
                         {"goldPct": 0.0, "regions": 0,
-                         "skipped": "候选过碎，判定无明确金饰（建议改用 clean 或人工指定）"})
+                         "skipped": "候选全是碎点，判定无明确金饰"
+                                    "（建议 clean / card，或人工 --gold-mask-image）"})
+            picked.sort(key=lambda d: -d["score"])
+            acc_px = 0.0
+            picks = []
+            for d in picked[:10]:
+                picks.append(d)
+                acc_px += d["mask"].sum()
+                if acc_px >= figure.sum() * max(0.0, gold_pct) / 100.0:
+                    break
+            block_mask = np.zeros(figure.shape, dtype=bool)
+            for d in picks:
+                block_mask |= d["mask"]
+            stats_note = {"accentBlocks": len(picks),
+                          "accentAreas": [round(d["areaMm2"], 2) for d in picks]}
     elif strategy == "innerFrame":
         # 内嵌金框：**四条独立矩形边**（不是环形）。
         # 为什么不用环：环是「带内孔的多边形」，而写 EDA / 预览都按
@@ -704,7 +991,11 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
     if target <= 0:
         return np.zeros(figure.shape, dtype=bool), {"goldPct": 0.0, "regions": 0}
 
-    if strategy in ("innerFrame", "outline"):
+    if block_mask is not None:
+        # 配饰块策略：形状已由连通块决定，绝不能再走 top-K / 收边 / filter_blobs，
+        # 否则刚挑出来的 10 个块会被重新打散成碎点。
+        mask = block_mask & figure
+    elif strategy in ("innerFrame", "outline"):
         # 几何策略：形状已由几何决定（环带/描边），score 只有 0/1。
         # 二分法和 top-K 在这里都不适用（分数只有两档），直接用阈值取。
         mask = (score > 0.5) & figure
@@ -721,27 +1012,27 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
             mask[sel] = True
             mask = mask.reshape(score.shape) & figure
 
-    # 收边策略按形状分类：
-    #   - 块状策略（highlights/accents）：先腐蚀去细毛刺、再膨胀回体积
-    #   - 线状策略（innerFrame/outline）：**绝不能收边**，
-    #     环带只有 1.2mm 宽，腐蚀+膨胀会把内外壁各扩 0.4mm，细环被填成实心
-    #     （实测：frieren 的 innerFrame 5.7% → 91%）
-    if strategy in ("innerFrame", "outline"):
-        mask = mask & figure
-    else:
-        r_open = max(2, int(round(0.45 * px_per_mm)))
-        r_grow = max(1, int(round(0.40 * px_per_mm)))
-        mask = _morph(_morph(mask, r_open, False), r_grow, True)
-        mask &= figure
+    if block_mask is None:
+        # 收边策略按形状分类：
+        #   - 块状策略（highlights）：先腐蚀去细毛刺、再膨胀回体积
+        #   - 线状策略（innerFrame）：**绝不能收边**，
+        #     环带只有 1.2mm 宽，腐蚀+膨胀会把内外壁各扩 0.4mm，细环被填成实心
+        #     （实测：frieren 的 innerFrame 5.7% → 91%）
+        if strategy in ("innerFrame", "outline"):
+            mask = mask & figure
+        else:
+            r_open = max(2, int(round(0.45 * px_per_mm)))
+            r_grow = max(1, int(round(0.40 * px_per_mm)))
+            mask = _morph(_morph(mask, r_open, False), r_grow, True)
+            mask &= figure
 
-    # 丢小碎块：先按最小可用面积过滤，如果块数仍太多就逐步提高门槛，
-    # 让块数落到 RENDER 上限内（块太碎会被工厂套准吃掉，图元也会爆）。
-    # 先合拢相近碎块（避免高光被切成几百个点），再按绝对最小面积 + 块数上限过滤
-    mask = _morph(mask, max(1, int(round(0.25 * px_per_mm))), True)
-    if strategy not in ("innerFrame", "outline"):
-        mask = _filter_blobs(mask, px_per_mm, GOLD_MIN_AREA_MM2, max_blocks=80)
-    # 几何策略（环带/描边）**跳过 _filter_blobs**：
-    # 它用「单个多边形回填」重建掩膜，会把环带的内孔一起填满 → 实心圆盘。
+        # 丢小碎块：先按最小可用面积过滤，如果块数仍太多就逐步提高门槛，
+        # 让块数落到 RENDER 上限内（块太碎会被工厂套准吃掉，图元也会爆）。
+        mask = _morph(mask, max(1, int(round(0.25 * px_per_mm))), True)
+        if strategy not in ("innerFrame", "outline"):
+            mask = _filter_blobs(mask, px_per_mm, GOLD_MIN_AREA_MM2, max_blocks=80)
+        # 几何策略**跳过 _filter_blobs**：
+        # 它用「单个多边形回填」重建掩膜，会把环带的内孔一起填满 → 实心圆盘。
     kept = len(_build_edge_loops(mask))
 
     stats = {
@@ -749,6 +1040,8 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
         "regions": kept,
         "thresholdNote": "亮度 65% + 梯度 35% 加权，按目标比例二分",
     }
+    if stats_note:
+        stats.update(stats_note)
     return mask, stats
 
 
@@ -918,29 +1211,56 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
     score[local <= 0] = 0.0                        # 不比周围亮的，直接排除
     score[~figure] = 0.0
 
+    block_mask = None
+    stats_note = {}
     if strategy == "accents":
         # 「金色配饰」策略：只管色相像金属的地方（宝石镶边、发饰、纽扣、武器）。
-        # 高光分数只在候选区内排序，不额外扩到别处 —— 这样沉金一定落在配饰上。
+        # 关键改动（2026-11-29）：**按连通块整体选**，不再按像素 top-K。
+        # 以前按像素吃满目标面积，结果把背景里的碎亮点也吃进来 → 满画面撒金点
+        # （greenhat / frieren 实测各 60 颗）。现在要求「成块的配饰」：
+        #   面积 0.5–40 mm²、bbox 填充率 ≥0.35、块级均分高，最多取 10 块。
         cand = warm_candidates(rgb, figure)
-        # 候选太少（<主体 0.5%）说明这张图没有明显金属件 → 退回高光策略。
-        # 实测 luffy 水彩图只有 1 块候选，做出来等于没沉金。
         if cand.sum() < figure.sum() * 0.005:
-            score = 0.75 * local_n + 0.25 * np.clip(grad_n, 0, 1)
-            score[local <= 0] = 0.0
-            score[~figure] = 0.0
+            # 没有金属色候选 = 这张图没有明确金饰。**不退回高光策略**：
+            # 高光是「哪里亮挑哪里」，在浅色/白底图上会把背景碎亮点一起吃掉，
+            # 成品是满画面撒金点（greenhat / frieren 实测都是这样）。
+            # 宁可这张图不出金，让 AI/用户改用 card / goldOutline / 人工指定区域。
+            return (np.zeros(figure.shape, dtype=bool),
+                    {"goldPct": 0.0, "regions": 0,
+                     "skipped": "无金属色候选，判定没有明确金饰"
+                                "（建议 card / goldOutline，或用 candidates 人工指认区域）"})
         else:
-            score[~cand] = 0.0
-            # 碎块保护：候选连不成「像配饰的块」时，判定这张图没有明确金饰。
-            # 实测 greenhat（浅色系、无金饰）被撒了 60+ 颗碎金点，观感很差。
-            # 判据：平均块面积 < 1.2 mm² → 视为碎噪，整类关掉。
-            _lbl_tmp, _regs_tmp = label_components(cand)
-            _big = [r for r in _regs_tmp if r["pixels"] / (px_per_mm ** 2) >= 1.2]
-            if not _big or (sum(r["pixels"] for r in _big)
-                            < cand.sum() * 0.35):
-                # 整体关掉沉金：把目标比例清零，交给上层跳过
+            lbl, regs = label_components(cand & figure)
+            picked = []
+            for r in regs:
+                area_mm2 = r["pixels"] / (px_per_mm ** 2)
+                if area_mm2 < 0.50 or area_mm2 > 40.0:
+                    continue
+                x0, y0, x1, y1 = r["bbox"]
+                bbox_mm2 = ((x1 - x0 + 1) * (y1 - y0 + 1)) / (px_per_mm ** 2)
+                if bbox_mm2 <= 0 or area_mm2 / bbox_mm2 < 0.35:
+                    continue
+                m = lbl == r["label"]
+                picked.append({"areaMm2": area_mm2, "score": float(score[m].mean()),
+                               "mask": m})
+            if not picked:
                 return (np.zeros(figure.shape, dtype=bool),
                         {"goldPct": 0.0, "regions": 0,
-                         "skipped": "候选过碎，判定无明确金饰（建议改用 clean 或人工指定）"})
+                         "skipped": "候选全是碎点，判定无明确金饰"
+                                    "（建议 clean / card，或人工 --gold-mask-image）"})
+            picked.sort(key=lambda d: -d["score"])
+            acc_px = 0.0
+            picks = []
+            for d in picked[:10]:
+                picks.append(d)
+                acc_px += d["mask"].sum()
+                if acc_px >= figure.sum() * max(0.0, gold_pct) / 100.0:
+                    break
+            block_mask = np.zeros(figure.shape, dtype=bool)
+            for d in picks:
+                block_mask |= d["mask"]
+            stats_note = {"accentBlocks": len(picks),
+                          "accentAreas": [round(d["areaMm2"], 2) for d in picks]}
     elif strategy == "innerFrame":
         # 内嵌金框：贴着**主体外沿**往里的一条环带。
         # **不能做包边**：官方/社区实测「先切割再镀铜」会在板边留空隙，
@@ -968,7 +1288,11 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
     if target <= 0:
         return np.zeros(figure.shape, dtype=bool), {"goldPct": 0.0, "regions": 0}
 
-    if strategy in ("innerFrame", "outline"):
+    if block_mask is not None:
+        # 配饰块策略：形状已由连通块决定，绝不能再走 top-K / 收边 / filter_blobs，
+        # 否则刚挑出来的 10 个块会被重新打散成碎点。
+        mask = block_mask & figure
+    elif strategy in ("innerFrame", "outline"):
         # 几何策略：形状已由几何决定（环带/描边），score 只有 0/1。
         # 二分法和 top-K 在这里都不适用（分数只有两档），直接用阈值取。
         mask = (score > 0.5) & figure
@@ -985,27 +1309,27 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
             mask[sel] = True
             mask = mask.reshape(score.shape) & figure
 
-    # 收边策略按形状分类：
-    #   - 块状策略（highlights/accents）：先腐蚀去细毛刺、再膨胀回体积
-    #   - 线状策略（innerFrame/outline）：**绝不能收边**，
-    #     环带只有 1.2mm 宽，腐蚀+膨胀会把内外壁各扩 0.4mm，细环被填成实心
-    #     （实测：frieren 的 innerFrame 5.7% → 91%）
-    if strategy in ("innerFrame", "outline"):
-        mask = mask & figure
-    else:
-        r_open = max(2, int(round(0.45 * px_per_mm)))
-        r_grow = max(1, int(round(0.40 * px_per_mm)))
-        mask = _morph(_morph(mask, r_open, False), r_grow, True)
-        mask &= figure
+    if block_mask is None:
+        # 收边策略按形状分类：
+        #   - 块状策略（highlights）：先腐蚀去细毛刺、再膨胀回体积
+        #   - 线状策略（innerFrame）：**绝不能收边**，
+        #     环带只有 1.2mm 宽，腐蚀+膨胀会把内外壁各扩 0.4mm，细环被填成实心
+        #     （实测：frieren 的 innerFrame 5.7% → 91%）
+        if strategy in ("innerFrame", "outline"):
+            mask = mask & figure
+        else:
+            r_open = max(2, int(round(0.45 * px_per_mm)))
+            r_grow = max(1, int(round(0.40 * px_per_mm)))
+            mask = _morph(_morph(mask, r_open, False), r_grow, True)
+            mask &= figure
 
-    # 丢小碎块：先按最小可用面积过滤，如果块数仍太多就逐步提高门槛，
-    # 让块数落到 RENDER 上限内（块太碎会被工厂套准吃掉，图元也会爆）。
-    # 先合拢相近碎块（避免高光被切成几百个点），再按绝对最小面积 + 块数上限过滤
-    mask = _morph(mask, max(1, int(round(0.25 * px_per_mm))), True)
-    if strategy not in ("innerFrame", "outline"):
-        mask = _filter_blobs(mask, px_per_mm, GOLD_MIN_AREA_MM2, max_blocks=80)
-    # 几何策略（环带/描边）**跳过 _filter_blobs**：
-    # 它用「单个多边形回填」重建掩膜，会把环带的内孔一起填满 → 实心圆盘。
+        # 丢小碎块：先按最小可用面积过滤，如果块数仍太多就逐步提高门槛，
+        # 让块数落到 RENDER 上限内（块太碎会被工厂套准吃掉，图元也会爆）。
+        mask = _morph(mask, max(1, int(round(0.25 * px_per_mm))), True)
+        if strategy not in ("innerFrame", "outline"):
+            mask = _filter_blobs(mask, px_per_mm, GOLD_MIN_AREA_MM2, max_blocks=80)
+        # 几何策略**跳过 _filter_blobs**：
+        # 它用「单个多边形回填」重建掩膜，会把环带的内孔一起填满 → 实心圆盘。
     kept = len(_build_edge_loops(mask))
 
     stats = {
@@ -1013,6 +1337,8 @@ def pick_gold_from_figure(rgb: np.ndarray, figure: np.ndarray, px_per_mm: float,
         "regions": kept,
         "thresholdNote": "亮度 65% + 梯度 35% 加权，按目标比例二分",
     }
+    if stats_note:
+        stats.update(stats_note)
     return mask, stats
 
 
@@ -1221,9 +1547,84 @@ def knock_out_cutouts(figure: np.ndarray, cutouts: list, w_mm: float, h_mm: floa
     return figure & ~hole
 
 
+def heart_points(cx: float, cy: float, r: float, seg: int = 48) -> list:
+    """心形（参数方程归一化到半径 r）。尖朝下，适合挂件/告白牌。"""
+    pts = []
+    for i in range(seg):
+        t = 2 * math.pi * i / seg
+        x = 16 * math.sin(t) ** 3
+        y = 13 * math.cos(t) - 5 * math.cos(2 * t) - 2 * math.cos(3 * t) - math.cos(4 * t)
+        pts.append([round(cx + x / 16 * r, 3), round(cy + y / 16 * r, 3)])
+    return pts
+
+
+def crescent_points(cx: float, cy: float, r: float, seg: int = 40) -> list:
+    """弯月：外弧 + 内弧反向拼成一个闭合轮廓（不是两个圆做布尔）。"""
+    pts = []
+    for i in range(seg + 1):
+        a = math.radians(-90 + 180 * i / seg)
+        pts.append([round(cx + r * math.cos(a), 3), round(cy + r * math.sin(a), 3)])
+    for i in range(seg + 1):
+        a = math.radians(90 - 180 * i / seg)
+        pts.append([round(cx + 0.62 * r * math.cos(a), 3), round(cy + 0.9 * r * math.sin(a), 3)])
+    return pts
+
+
+def load_cutout_spec(path: Path, w_mm: float, h_mm: float) -> list:
+    """读自定义镂空 JSON。
+
+    格式（坐标 mm，原点左下，Y 向上）：
+      {"cutouts": [{"kind": "heart", "points": [[x,y], ...]}, ...]}
+    也接受 `{"cutouts": [{"kind":"heart","shape":"heart","cx":..,"cy":..,"r":..}]}` 这类参数式。
+    """
+    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    items = data.get("cutouts") if isinstance(data, dict) else data
+    out = []
+    for i, it in enumerate(items or []):
+        # 坐标数组优先；没有才走 shape 参数式。
+        # 判据必须是「列表」——`points` 键在 star 里曾经被误用作顶点数（int），会炸。
+        if isinstance(it.get("points"), (list, tuple)):
+            pts = [[round(float(p[0]), 3), round(float(p[1]), 3)] for p in it["points"]]
+        else:
+            shape = str(it.get("shape") or it.get("kind") or "").lower()
+            cx = float(it.get("cx", w_mm / 2))
+            cy = float(it.get("cy", h_mm / 2))
+            r = float(it.get("r", min(w_mm, h_mm) * 0.08))
+            if shape == "heart":
+                pts = heart_points(cx, cy, r)
+            elif shape in ("crescent", "moon"):
+                pts = crescent_points(cx, cy, r)
+            elif shape in ("circle", "dot"):
+                pts = circle_points(cx, cy, r)
+            elif shape in ("rect", "roundedRect"):
+                pw = float(it.get("w", 2 * r))
+                ph = float(it.get("h", 2 * r))
+                pts = rounded_rect_points(cx - pw / 2, cy - ph / 2, pw, ph,
+                                          float(it.get("radius", 0.0)))
+            elif shape == "star":
+                # 注意：顶点数用 numPoints，不能用 points —— 那个键是坐标数组
+                pts = star_polygon(cx, cy, r, r * float(it.get("innerRatio", 0.42)),
+                                   int(it.get("numPoints", 5)))
+            else:
+                raise SystemExit(f"自定义镂空 #{i + 1}：不认识的 shape={shape!r}"
+                                 "（heart / crescent / circle / rect / star，或直接给 points）")
+        if len(pts) < 3:
+            continue
+        out.append({"kind": str(it.get("kind") or it.get("shape") or "custom"),
+                    "points": pts})
+    return out
+
+
 def make_cutouts(kind: str, w_mm: float, h_mm: float, px_per_mm: float,
-                 figure: np.ndarray | None = None) -> list:
-    """按 preset 生成镂空列表。kind: none / cornerStars / moons / scattered / silhouette。"""
+                 figure: np.ndarray | None = None,
+                 spec_path: Path | None = None) -> list:
+    """按 preset 生成镂空列表。
+
+    kind: none / cornerStars / moons / scattered / custom（配 spec_path）
+    底层能力是「板框层任意闭合回路」，预设只是常用形状；要别的形状就给自定义 JSON。
+    """
+    if spec_path is not None:
+        return load_cutout_spec(spec_path, w_mm, h_mm)
     if kind in (None, "", "none"):
         return []
     out = []
@@ -1346,7 +1747,8 @@ def _to_path(poly: list, ox: float, oy: float, close: bool = False) -> str:
 # ══════════════════════════════════════════════════════════════════════
 
 def build_js(art, outline, hole, hole_dia, sides, offset_x, offset_y,
-             gold_polys: list | None = None, cutouts: list | None = None) -> str:
+             gold_polys: list | None = None, cutouts: list | None = None,
+             silk_mark: bool = True) -> str:
     w_mm, h_mm = art["widthMm"], art["heightMm"]
     uri = "data:image/png;base64," + base64.b64encode(art["pngBytes"]).decode("ascii")
     L = []
@@ -1354,7 +1756,7 @@ def build_js(art, outline, hole, hole_dia, sides, offset_x, offset_y,
     A("// 彩印板写入脚本（由 jlc_colorful.py 生成）")
     A("// 位图对象 → 丝印层（3=顶 / 4=底）。导出时 getGerberFile(name, true) 才出 FCTS/FCBS。")
     A("const out = { image: false, bottom: false, outline: false, hole: false,"
-      " goldCopper: 0, goldMask: 0, cutouts: 0, err: [] };")
+      " goldCopper: 0, goldMask: 0, cutouts: 0, silkMark: false, err: [] };")
     A("const uri = " + json.dumps(uri) + ";")
     A(f"const W = {round(w_mm * MM2MIL, 2)}, H = {round(h_mm * MM2MIL, 2)};")
     A(f"const X = {round(offset_x * MM2MIL, 2)}, TOP_Y = {round((offset_y + h_mm) * MM2MIL, 2)};")
@@ -1412,6 +1814,22 @@ def build_js(art, outline, hole, hole_dia, sides, offset_x, offset_y,
         A("  await eda.pcb_PrimitiveFill.create(12, c, '', 0, 0, false);")
         A("  out.hole = true;")
         A("} catch (e) { out.err.push('hole: ' + String(e && e.message).slice(0, 120)); }")
+    # 客编豁免（官方文档原文）：设计里**有字符层**时，CAM 把客编/单号加到丝印层；
+    # 彩印不按 Gerber 生产 → 成品实际没有客编。若**没有字符层**（只有图片），
+    # CAM 会把客编放到阻焊开窗层 → 成品带客编，且无法指定位置。
+    # 所以放一个白色小字在底部白边里当「字符层占位」：即使被印出来也是白字压白底。
+    # 线宽必须 ≥0.15mm（丝印工艺下限，校验器会拦 <0.15 的 D 码）；
+    # 字高 1.2mm / 线宽 0.16mm 是「能印出来且不显眼」的组合。
+    sm_x = round((offset_x + 1.0) * MM2MIL, 2)
+    sm_y = round((offset_y + 1.2) * MM2MIL, 2)
+    if silk_mark:
+        A("")
+        A("// 客编豁免占位字符（官方：有字符层时客编进丝印层，彩印不印 Gerber → 成品无客编）")
+        A("try {")
+        A(f"  await eda.pcb_PrimitiveString.create(3, {sm_x}, {sm_y}, 'ART', 'default', "
+          f"{round(1.2 * MM2MIL, 2)}, {round(0.16 * MM2MIL, 2)}, 3, 0, false, 0, false, false);")
+        A("  out.silkMark = true;")
+        A("} catch (e) { out.err.push('silkMark: ' + String(e && e.message).slice(0, 120)); }")
     A("")
     A("await eda.pcb_Document.save();")
     A("return out;")
@@ -1461,31 +1879,39 @@ def render_preview(art, outline, path: Path, padding_mm: float = 4.0, ppm: float
 
     board = Image.new("RGBA", art_img.size, BOARD_WHITE + (255,))
     # 先铺沉金，再叠彩印。
-    # 沉金直接用**位图的透明区**铺（同一份像素掩膜），不重画多边形 ——
-    # 多边形经过 DP/Chaikin 平滑，与透明区偏差可达 40%，
-    # 预览会出现"挖了洞没铺金"的黑块（实测踩过）。多边形只给 EDA 用。
+    # 沉金用**gold-mask**（真正被挖成金的那块），不能用「位图所有透明像素」：
+    # 透明底源图的背景本来就是透明的，用 alpha 当金层会把整个背景涂成金色
+    # （实测：crocodile 真金 0.65%，预览却涂了 51% 的板面）。
+    # 只有「挖金产生的透明」才是金，背景透明是白阻焊。
     if gold_polys:
         if art.get("goldFromAlpha", True):
-            # 块状策略：沉金区已从位图挖成透明，直接用 alpha 当金层（最准）
             a_ch = np.asarray(art_img)[:, :, 3]
-            hole = np.zeros(a_ch.shape, dtype=bool)
+            gm = art.get("goldMask")
+            if gm is not None:
+                # 用 gold-mask 缩放到预览尺寸（NEAREST 保硬边）
+                gm_img = Image.fromarray((gm * 255).astype(np.uint8), "L").resize(
+                    (art_img.size[0], art_img.size[1]), Image.NEAREST)
+                gold_sel = np.asarray(gm_img) > 127
+            else:
+                gold_sel = a_ch < 128
+            hole = np.zeros(gold_sel.shape, dtype=bool)
             if cutouts:
-                _hm = Image.new("L", a_ch.shape[::-1], 0)
+                _hm = Image.new("L", gold_sel.shape[::-1], 0)
                 _hd = ImageDraw.Draw(_hm)
                 for c in cutouts:
-                    _pts = [(x / w_mm * a_ch.shape[1],
-                             (1 - y / h_mm) * a_ch.shape[0]) for x, y in c["points"]]
+                    _pts = [(x / w_mm * gold_sel.shape[1],
+                             (1 - y / h_mm) * gold_sel.shape[0]) for x, y in c["points"]]
                     if len(_pts) >= 3:
                         _hd.polygon(_pts, fill=255)
                 hole = np.asarray(_hm) > 127
             gimg = np.zeros((art_img.size[1], art_img.size[0], 3), dtype=np.uint8)
             gimg[:, :] = GOLD_FILL
-            gmask_np = np.where((a_ch < 128) & ~hole, 255, 0).astype(np.uint8)
+            gmask_np = np.where(gold_sel & ~hole, 255, 0).astype(np.uint8)
             gold_layer = Image.fromarray(gimg, "RGB").convert("RGBA")
             gold_layer.putalpha(Image.fromarray(gmask_np, "L"))
             board.alpha_composite(gold_layer)
         else:
-            # 几何策略（innerFrame）：位图没挖洞，金框按多边形画，油墨盖在上面
+            # 几何策略（innerFrame / 金线）：金按多边形画
             gimg = Image.new("RGBA", art_img.size, (0, 0, 0, 0))
             gd = ImageDraw.Draw(gimg)
             for poly in gold_polys:
@@ -1537,7 +1963,14 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
                  gold_pct: float | None = None, gold_strategy: str | None = None,
                  gold_mask_path: Path | None = None,
                  gold_region_ids: list[int] | None = None,
-                 cutout_kind: str = "none") -> int:
+                 cutout_kind: str = "none",
+                 backplate: str | None = None,
+                 backplate_inset_mm: float | None = None,
+                 backplate_radius_mm: float | None = None,
+                 keyline: str | None = None,
+                 keyline_width_mm: float | None = None,
+                 silk_mark: bool = True,
+                 cutout_spec: Path | None = None) -> int:
     out.mkdir(parents=True, exist_ok=True)
     log(f"源图: {src}")
     rgb, alpha = load_source(src)
@@ -1550,46 +1983,59 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
     gs = preset["goldStrategy"] if gold_strategy is None else gold_strategy
     if gs == "none":
         gp = 0.0
-    log(f"  方案: {preset['name']}（沉金 {gp}% / {gs}）")
+    if gs == "innerFrame":
+        gp = 0.0            # 金框是几何图形，**不能**挖位图（挖了整块主体变白）
+    bp = preset.get("backplate") if backplate is None else backplate
+    bp_inset = (preset.get("backplateInsetMm", BACKPLATE_DEFAULT_INSET_MM)
+                if backplate_inset_mm is None else backplate_inset_mm)
+    bp_radius = (preset.get("backplateRadiusMm", BACKPLATE_DEFAULT_RADIUS_MM)
+                 if backplate_radius_mm is None else backplate_radius_mm)
+    kl = preset.get("keyline") if keyline is None else keyline
+    kw = (preset.get("keylineWidthMm", KEYLINE_WIDTH_MM)
+          if keyline_width_mm is None else keyline_width_mm)
+    if bp and str(bp).lower() in ("none", "off"):
+        bp = None
+    if kl and str(kl).lower() in ("none", "off"):
+        kl = None
+    log(f"  方案: {preset['name']}（金块 {gp}% / {gs}；卡片底 {bp or '无'}；金线 {kl or '无'}）")
 
     art = fit_budget(rgb, alpha, box, width_mm, colors, px_per_mm, dither, gp, gs,
-                     gold_mask_path, gold_region_ids)
+                     gold_mask_path, gold_region_ids,
+                     bp, bp_inset, bp_radius, kl, kw)
 
     # 镂空：生成几何 + 把位图对应区域挖掉（内缩，避免断墨）
     cutouts = make_cutouts(cutout_kind, art["widthMm"], art["heightMm"], art["pxPerMm"],
-                           art.get("figureMask"))
+                           art.get("figureMask"), cutout_spec)
     cutout_warns: list[str] = []
     if cutouts:
         cutout_warns = validate_cutouts(cutouts, art["widthMm"], art["heightMm"])
         for w in cutout_warns:
             log(f"  ! {w}")
-        # 重出位图：把镂空区挖成透明
-        fig = art.get("figureMask")
-        if fig is not None:
-            fig2 = knock_out_cutouts(fig, cutouts, art["widthMm"], art["heightMm"],
-                                     art["pxPerMm"])
-            # 关键：**不重新量化**。只在现有调色板上补一个透明索引，
-            # 把镂空区指过去 —— 重新量化会把沉金的透明区当可见像素喂进
-            # MEDIANCUT，于是挖金区变成黑块（实测每次都复现）。
-            src_img = Image.open(io.BytesIO(art["pngBytes"]))
-            idx = np.asarray(src_img, dtype=np.uint8).copy()
-            pal = list(src_img.getpalette() or [])
-            if src_img.mode != "P":
-                raise SystemExit("内部错误：彩印位图应为 P 模式")
-            if "transparency" in src_img.info:
-                trans_idx = int(src_img.info["transparency"])
-                # 原透明区（沉金挖出来的）保持原样，只把镂空区也指过去
-                idx[fig2 == False] = trans_idx
-            else:
-                trans_idx = (len(pal) // 3)
-                pal = pal + [0, 0, 0]
-                idx[fig2 == False] = trans_idx
-            out_img = Image.fromarray(idx, "P")
-            out_img.putpalette(pal)
-            buf = io.BytesIO()
-            out_img.save(buf, format="PNG", optimize=True, transparency=trans_idx)
-            art["pngBytes"] = buf.getvalue()
-            art["transparent"] = True
+        # 在**当前 alpha** 上挖镂空（不能再用主体掩膜：卡片底会把主体掩膜以外的区域
+        # 重新变回透明，整块深色底会被挖没）。流程：读现有透明索引 → 加镂空孔。
+        src_img = Image.open(io.BytesIO(art["pngBytes"]))
+        if src_img.mode != "P":
+            raise SystemExit("内部错误：彩印位图应为 P 模式")
+        idx = np.asarray(src_img, dtype=np.uint8).copy()
+        pal = list(src_img.getpalette() or [])
+        if "transparency" in src_img.info:
+            trans_idx = int(src_img.info["transparency"])
+            alpha_mask = idx != trans_idx
+        else:
+            trans_idx = len(pal) // 3
+            pal = pal + [0, 0, 0]
+            alpha_mask = np.ones(idx.shape, dtype=bool)
+        all_px = np.ones(alpha_mask.shape, dtype=bool)
+        holes = knock_out_cutouts(all_px, cutouts, art["widthMm"], art["heightMm"],
+                                  art["pxPerMm"])
+        alpha_mask &= holes
+        idx[~alpha_mask] = trans_idx
+        out_img = Image.fromarray(idx, "P")
+        out_img.putpalette(pal)
+        buf = io.BytesIO()
+        out_img.save(buf, format="PNG", optimize=True, transparency=trans_idx)
+        art["pngBytes"] = buf.getvalue()
+        art["transparent"] = True
         log(f"  镂空 {len(cutouts)} 个（{cutout_kind}）")
     log(f"  板面 {art['widthMm']} x {art['heightMm']} mm（矩形{'圆角' if corner_mm > 0 else ''}）")
     log(f"  位图 {art['wPx']}x{art['hPx']} px = {art['pxPerMm']} px/mm, {art['colors']} 色, "
@@ -1605,7 +2051,12 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
     # 沉金：一份掩膜 → PNG 挖透明 + mm 多边形（铜/开窗），天然对位
     gold_stats = art.get("goldStats") or {"goldPct": 0.0, "regions": 0}
     gold_polys = art.get("goldPolys") or []
-    art["goldFromAlpha"] = gs not in ("innerFrame",)
+    gold_strokes = art.get("goldStrokes") or []
+    # 纯金线 / 卡片底 / 金框这类「几何 + 显式多边形」方案不能用 alpha 当金层
+    # （alpha 里还有大片留白），预览必须按多边形画。
+    art["goldFromAlpha"] = bool(gs in ("accents", "highlights")
+                                and not gold_strokes
+                                and not art.get("backplate"))
     if gs == "innerFrame":
         # 金框：不挖位图（挖了必错），只铺铜 + 开窗；四条独立边
         gold_polys = _frame_polys(art["widthMm"], art["heightMm"])
@@ -1614,17 +2065,33 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
             "goldPct": round(area / (art["widthMm"] * art["heightMm"]) * 100, 2),
             "regions": len(gold_polys),
         }
+    if gold_strokes:
+        # 描边 → ribbon 四边形串（EDA 单多边形填充没有孔洞，环带必须切片）
+        stroke_polys: list = []
+        for st in gold_strokes:
+            stroke_polys.extend(ribbon_quads(st["points"], st["widthMm"],
+                                             st.get("closed", True)))
+        gold_polys = list(gold_polys) + stroke_polys
+        gold_stats = dict(gold_stats)
+        gold_stats["strokePolygons"] = len(stroke_polys)
+        gold_stats["goldPct"] = round(gold_stats.get("goldPct", 0.0)
+                                      + gold_stats.get("keylinePct", 0.0), 2)
+    if gold_stats.get("skipped"):
+        log(f"  ! 未出沉金：{gold_stats['skipped']}")
     if gold_polys:
-        log(f"  沉金 {gold_stats.get('goldPct', 0)}% 板面 / {len(gold_polys)} 个多边形")
+        extra = (f"（金线 {gold_stats.get('keylinePct', 0)}% / "
+                 f"{len(gold_strokes)} 条 / {len(gold_polys)} 块切片）" if gold_strokes else "")
+        log(f"  沉金 {gold_stats.get('goldPct', 0)}% 板面 / {len(gold_polys)} 个多边形{extra}")
         (out / "gold.json").write_text(
             json.dumps({"polys": gold_polys, "stats": gold_stats}, ensure_ascii=False),
             encoding="utf-8")
-        gmask = Image.fromarray((art["goldMask"] * 255).astype(np.uint8), "L")
-        gmask.save(out / "gold-mask.png")
+        if art.get("goldMask") is not None:
+            gmask = Image.fromarray((art["goldMask"] * 255).astype(np.uint8), "L")
+            gmask.save(out / "gold-mask.png")
 
     js_path = js or (out / "write.js")
     js_path.write_text(build_js(art, outline, hole, hole_dia, sides, offset_x, offset_y,
-                                gold_polys, cutouts), encoding="utf-8")
+                                gold_polys, cutouts, silk_mark), encoding="utf-8")
     log(f"  写出 {js_path}")
 
     if png:
@@ -1654,8 +2121,20 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
         "craftName": preset["name"],
         "goldStrategy": gs,
         "goldPct": gold_stats.get("goldPct", 0.0),
+        # 注意区分两个数：
+        #   goldRegions  = 轮廓段数（_build_edge_loops 数出来的，一块配饰可能有多段）
+        #   goldBlocks   = 真正选中的配饰块数（AI 判断「这块是金饰」时看这个）
         "goldRegions": gold_stats.get("regions", 0),
+        "goldBlocks": gold_stats.get("accentBlocks"),
+        "goldBlockAreasMm2": gold_stats.get("accentAreas"),
+        "goldSkipped": gold_stats.get("skipped"),
         "goldPolygons": len(gold_polys),
+        "backplate": art.get("backplate"),
+        "keyline": kl,
+        "keylineWidthMm": round(kw, 3) if kl else None,
+        "goldStrokeCount": len(gold_strokes),
+        "goldStrokePolygons": gold_stats.get("strokePolygons", 0),
+        "silkMark": bool(silk_mark),
         "cutoutKind": cutout_kind,
         "cutoutCount": len(cutouts),
         "cutoutWarnings": cutout_warns,
@@ -1683,6 +2162,18 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
         "",
         "## 沉金高光（一图两工艺）",
     ]
+    if gold_strokes:
+        order += [
+            f"金色描边 {len(gold_strokes)} 条（{kl}，可见宽 {kw}mm）",
+            "做法：沿剪影/卡片边压金线——位图挖 0.40mm 透明 + 铜线 + 开窗 0.64mm",
+            "两条边是 ribbon 切片（EDA 单多边形填充没有孔洞，环带必须切成小四边形）",
+        ]
+    if art.get("backplate"):
+        bpi = art["backplate"]
+        order += [
+            f"卡片底色 {bpi['color']}（离板边 {bpi['insetMm']}mm，圆角 {bpi['radiusMm']}mm）",
+            "做法：透明区铺一层深色油墨当「卡纸」，最外留白边；不需要额外工艺",
+        ]
     if cutouts:
         order += [
             f"镂空 {len(cutouts)} 个（{cutout_kind}）",
@@ -1714,7 +2205,8 @@ def cmd_pipeline(src: Path, out: Path, width_mm: float, colors: int, px_per_mm: 
         "",
         "## 注意",
         "- 彩印不能用普通免费打样券，需彩色丝印券（30/50 元档）",
-        "- 客编位置不可控：没有字符层时工厂会印在开窗层，角落要留空",
+        "- 客编：官方规则——设计里**有字符层**时客编进丝印层，彩印不按 Gerber 产 → 成品无客编。"
+        "本脚本已自动放一个 1mm 占位小字（底部白边，白字压白底）",
         "- 彩印数据不跟随 Gerber 微调；超容差会直接不生成",
         f"- FCBM（Mark 点文件）：{'会生成' if min(art['widthMm'], art['heightMm']) >= 52 else '不会生成（最短边 <52 mm）'}",
         "",
@@ -2208,12 +2700,27 @@ def main(argv: list[str]) -> int:
     b.add_argument("--gold-mask-image", default=None,
                    help="外部沉金蒙版图（白=沉金）。给了就完全按蒙版走，不再自动挑位置")
     b.add_argument("--gold-strategy", default=None,
-                   choices=["accents", "highlights", "frame", "none"],
+                   choices=["accents", "highlights", "innerFrame", "none"],
                    help="覆盖方案的沉金选区策略")
+    b.add_argument("--backplate", default=None,
+                   help="卡片底色油墨：auto / #RRGGBB / none；不给就用方案默认")
+    b.add_argument("--backplate-inset", type=float, default=None,
+                   help=f"卡片底离板边（毫米），默认 {BACKPLATE_DEFAULT_INSET_MM}")
+    b.add_argument("--backplate-radius", type=float, default=None,
+                   help=f"卡片底圆角（毫米），默认 {BACKPLATE_DEFAULT_RADIUS_MM}")
+    b.add_argument("--keyline", default=None,
+                   choices=["none", "silhouette", "frame", "both"],
+                   help="金色描边：剪影 / 卡片边 / 两者；不给就用方案默认")
+    b.add_argument("--keyline-width", type=float, default=None,
+                   help=f"金色描边可见宽度（毫米），默认 {KEYLINE_WIDTH_MM}")
+    b.add_argument("--no-silk-mark", action="store_true",
+                   help="不放假字符占位（默认放：官方规则下能避免客编被印到开窗层）")
     b.add_argument("--side", choices=["top", "both"], default="top")
     b.add_argument("--cutout", default="none",
-                   choices=["none", "cornerStars", "moons", "scattered"],
-                   help="镂空方案：none / 四角星 / 顶部弯月 / 散点（当星点）")
+                   choices=["none", "cornerStars", "moons", "scattered", "custom"],
+                   help="镂空方案：none / 四角星 / 顶部弯月 / 散点（当星点）/ custom（配 --cutout-json）")
+    b.add_argument("--cutout-json", default=None,
+                   help="自定义镂空 JSON（坐标 mm，原点左下）。给了就忽略 --cutout 预设")
     b.add_argument("--hole", action="store_true", help="挂孔（默认不挂：彩印板多为摆件/卡片）")
     b.add_argument("--hole-dia", type=float, default=HOLE_DIAMETER_MM)
     b.add_argument("--offset-x", type=float, default=0.0)
@@ -2248,6 +2755,10 @@ def main(argv: list[str]) -> int:
         ([int(x) for x in args.gold_regions.split(",") if x.strip()]
          if args.gold_regions else None),
         args.cutout,
+        args.backplate, args.backplate_inset, args.backplate_radius,
+        args.keyline, args.keyline_width,
+        not args.no_silk_mark,
+        Path(args.cutout_json) if args.cutout_json else None,
     )
 
 
