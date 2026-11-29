@@ -316,8 +316,11 @@ def verify(src: Path, width_mm: float | None = None, height_mm: float | None = N
                 continue
             if short < MIN_CUTOUT_SLOT_MM:
                 bad.append(f"#{i} 最窄 {short:.2f}mm < {MIN_CUTOUT_SLOT_MM}mm")
-            # 「槽长 > 2×槽宽」只适用于长条槽；圆孔/星形等紧凑形只判最小尺寸
-            elif ratio > 1.4 and long_ < CUTOUT_ASPECT_MIN * short:
+            # 「槽长 > 2×槽宽」只适用于**矩形长条槽**。
+            # 弯月/心形/星形的 bbox 比例可能 >1.4，但实际是弯的，不是槽——
+            # 用「多边形面积 / bbox 面积」区分：长条矩形填充率接近 1，弯月只有 0.5 左右。
+            elif ratio > 1.4 and long_ < CUTOUT_ASPECT_MIN * short \
+                    and area_of(c) / max(bw * bh, 1e-6) > 0.60:
                 bad.append(f"#{i} 长条槽 长宽比 {ratio:.2f} < {CUTOUT_ASPECT_MIN}")
         add("cutout.size", not bad,
             f"{len(cutouts)} 个镂空全部合格" if not bad else "；".join(bad))
